@@ -1,5 +1,0 @@
-#!/bin/sh
-
-echo "$PATH" \
-| tr ':' '\n' \
-| xargs -I{} sh -c 'test -w {} && echo "UNSAFE: {}"'
