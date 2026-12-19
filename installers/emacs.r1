@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+source "${BASH_SOURCE%/*}/../lib/_"
+
+dotheader "SETTING UP EMACS.."
+
+require_installer package-manager
+
+
+function install_xterm_24bit_term_info() {
+  if [ ! -d ~/.terminfo ]; then
+    tic -x -o ~/.terminfo "$(dotfiles_location)/misc/terminfo/terminfo-24bit.src"
+  fi
+}
+
+
+function install_emacs() {
+  if [ ! -d ~/.emacs.d ]; then
+    dotsay "@blue@b[[+ Installing emacs to ~/.emacs.d]]"
+    git clone git@github.com:purcell/emacs.d.git  ~/.emacs.d
+    echo 'file complete to ~/.emacs.d'
+  fi
+}
+
+
+install_xterm_24bit_term_info
+install_emacs

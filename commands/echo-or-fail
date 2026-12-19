@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+function echo_or_fail_test() (
+	source "$DOROTHY/sources/bash.bash"
+	eval-tester --ignore-stderr --status=22 -- echo-or-fail --help
+)
+
+function echo_or_fail() (
+	source "$DOROTHY/sources/stdinargs.bash"
+
+	# =====================================
+	# Arguments
+
+	function help {
+		__print_help "$@" <<-EOF || return $?
+			ABOUT:
+			If input is provided, output it.
+			If no input was provided, fail.
+
+			USAGE:
+			\`echo-or-fail [...options] [--] ...<input>\`
+			\`echo-lines ...<input> | echo-or-fail [...options]\`
+
+			OPTIONS:
+			$(__stdinargs__help_options --)
+
+			EXAMPLES:
+			\`\`\`
+			echo-or-fail -- 'sup'
+			printf '%s\n' 'sup' | echo-or-fail --stdin
+			\`\`\`
+			Outputs: \`sup\`
+			Returns: [0]
+
+			\`\`\`
+			echo-or-fail ''
+			echo-or-fail -- ''
+			echo-or-fail --
+			printf '%s' '' | echo-or-fail --stdin
+			true | echo-or-fail --stdin
+			\`\`\`
+			Returns: [96]
+		EOF
+		return 22 # EINVAL 22 Invalid argument
+	}
+
+	# =====================================
+	# Action
+
+	function __on_whole {
+		__print_piece "$1" || return $?
+	}
+
+	function __on_nothing {
+		return 96 # ENODATA 96 No message available on STREAM
+	}
+
+	stdinargs "$@"
+)
+
+# fire if invoked standalone
+if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
+	if [[ $* == '--test' ]]; then
+		echo_or_fail_test
+	else
+		echo_or_fail "$@"
+	fi
+fi

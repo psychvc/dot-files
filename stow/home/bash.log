@@ -1,0 +1,2 @@
+Nov 07 13:07:34 [  fatal] [example.com] Missing required argument to _alert_ ( main:init.sh:90 < source:init.sh:95 < source:.bashrc:31 < source:.bash_profile:46 )
+Nov 07 13:24:21 [  fatal] [example.com]  command: '' (line: ) [func: ( source:init.sh:35 < source:.bashrc:45 < source:.bash_profile:46 )] ( source:init.sh:35 < source:.bashrc:45 < source:.bash_profile:46 )

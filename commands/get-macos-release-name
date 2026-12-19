@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+# @todo deprecate for `get-system`
+
+function get_macos_release_name_test() (
+	source "$DOROTHY/sources/bash.bash"
+	eval-tester --ignore-stderr --status=22 -- get-macos-release-name --help
+)
+
+function get_macos_release_name() (
+	source "$DOROTHY/sources/bash.bash"
+
+	# =====================================
+	# Arguments
+
+	function help {
+		__print_help "$@" <<-EOF || return $?
+			ABOUT:
+			Get the release name of the macOS system.
+
+			USAGE:
+			\`get-macos-release-name\`
+		EOF
+		return 22 # EINVAL 22 Invalid argument
+	}
+
+	# process
+	local item
+	while [[ $# -ne 0 ]]; do
+		item="$1"
+		shift
+		case "$item" in
+		'--help' | '-h') help ;;
+		'--'*) help 'An unrecognised flag was provided: ' --variable-value={item} ;;
+		*) help 'An unrecognised argument was provided: ' --variable-value={item} ;;
+		esac
+	done
+
+	# =====================================
+	# Action
+
+	# get macos major version
+	local macos_major_version _
+	IFS=. read -r macos_major_version _ < <(sw_vers -productVersion)
+
+	case "$macos_major_version" in
+        27) __print_lines 'gloden' ;;
+	26) __print_lines 'tahoe' ;;
+	15) __print_lines 'sequoia' ;;
+	14) __print_lines 'sonoma' ;;
+	13) __print_lines 'ventura' ;;
+	12) __print_lines 'monterey' ;;
+	11) __print_lines 'big_sur' ;;
+	*)
+		__print_error 'Unable to detect the release name of this macOS version. Please send a PR to: ' --code='https://github.com/bevry/dorothy/blob/master/commands/get-macos-release-name'
+		return 1
+		;;
+	esac
+)
+
+# fire if invoked standalone
+if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
+	if [[ $* == '--test' ]]; then
+		get_macos_release_name_test
+	else
+		get_macos_release_name "$@"
+	fi
+fi

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+
+source "${BASH_SOURCE%/*}/../lib/_"
+
+# NOTE: TILING AND WINDOW MANAGEMENT
+
+
+# - prereq brew install jq
+
+
+function install_limelight() {
+    local install_dir=$HOME/code/tools
+    dotlib_git_clone_recursive  \
+        $install_dir            \
+        "limelight"       \
+        git@github.com:molleweide/limelight.git
+
+    pushd $install_dir/limelight > /dev/null 2>&1
+    make
+    popd $dest> /dev/null 2>&1
+    ln -s $install_dir/limelight/bin/limelight /usr/local/bin/limelight
+}
+
+
+dotheader "SETTING UP TILING.."
+
+if is_macos; then
+    require_installer package-manager
+    brew_install jq
+    brew_tap koekeishiya/formulae
+    brew_install skhd
+
+  # fork and look into the code myself
+  #   -> rm borders completely
+  install_limelight
+  # uebersicht yabai
+  brew services start skhd
+
+elif is_linux; then
+
+    source_dir=$HOME/code/dwm
+    git clone https://github.com/LukeSmithxyz/dwm $source_dir
+    pushd $source_dir > /dev/null 2>&1
+    sudo make install
+    popd > /dev/null 2>&1
+
+fi
