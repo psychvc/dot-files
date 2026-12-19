@@ -1,0 +1,24 @@
+# add a lazy-load function directory
+emulate -L zsh; setopt local_options extended_glob null_glob
+
+local libdir="$1"
+local include_subdirs="${2:-false}"
+local fn d
+
+if [[ ! -d "$libdir" ]]; then
+  echo "Function directory not found: $1" >&2 && return 1
+fi
+
+fpath=("$libdir" $fpath)
+for fn in "$libdir"/*(.N); do
+  autoload -Uz "$fn"
+done
+
+if [[ "$include_subdirs" == "true" ]]; then
+  for d in "$libdir"/*/; do
+    fpath=("$d" $fpath)
+    for fn in "$d"/*(.N); do
+      autoload -Uz "$fn"
+    done
+  done
+fi

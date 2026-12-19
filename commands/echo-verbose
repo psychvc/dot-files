@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+function echo_verbose_test() (
+	source "$DOROTHY/sources/bash.bash"
+	eval-tester --ignore-stderr --status=22 -- echo-verbose --help
+)
+
+function echo_verbose() (
+	source "$DOROTHY/sources/stdinargs.bash"
+
+	# =====================================
+	# Arguments
+
+	function help {
+		__print_help "$@" <<-EOF || return $?
+			ABOUT:
+			Quickly output inputs and their position.
+
+			USAGE:
+			\`echo-verbose [...options] [--] ...<input>\`
+			\`echo-lines ...<input> | echo-verbose [...options]\`
+
+			OPTIONS:
+			$(__stdinargs__help_options --)
+
+			EXAMPLES:
+			\`\`\`
+			echo-verbose -- a b c
+			echo-lines -- a b c | echo-verbose --stdin
+			\`\`\`
+			Outputs:
+			\`\`\`
+			[0] = [a]
+			[1] = [b]
+			[2] = [c]
+			\`\`\`
+			Returns: [0]
+		EOF
+		return 22 # EINVAL 22 Invalid argument
+	}
+
+	# =====================================
+	# Action
+
+	# on each input, update the position, and output
+	# @todo make the styles the same as `__dump` ?
+	local inputs=()
+	function __on_piece {
+		inputs+=("$1")
+	}
+	function __on_nothing {
+		__print_style --commentary-nothing-provided || return $?
+	}
+	function __on_finish {
+		__print_style --variable-value={inputs}
+	}
+
+	stdinargs "$@"
+)
+
+# fire if invoked standalone
+if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
+	if [[ $* == '--test' ]]; then
+		echo_verbose_test
+	else
+		echo_verbose "$@"
+	fi
+fi

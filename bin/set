@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+source "${BASH_SOURCE%/*}/../lib/_"
+
+# # INIT STUFF
+
+"./${BASH_SOURCE%/*}/bootstrap"
+pushd $DOTFILES > /dev/null 2>&1
+popd > /dev/null 2>&1
+"./${BASH_SOURCE%/*}/symlink"
+
+require_installer keyboard

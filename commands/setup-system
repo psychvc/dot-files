@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+
+function setup_system_test() (
+	source "$DOROTHY/sources/bash.bash"
+	eval-tester --ignore-stderr --status=22 -- setup-system --help
+)
+
+function setup_system() (
+	source "$DOROTHY/sources/bash.bash"
+	source "$(type -P eval-helper)"
+
+	# =====================================
+	# Arguments
+
+	function help {
+		__print_help "$@" <<-EOF || return $?
+			ABOUT:
+			Configure the system to our expectations.
+
+			USAGE:
+			\`setup-system <install|update|clean>\`
+		EOF
+		return 22 # EINVAL 22 Invalid argument
+	}
+
+	# process
+	local item action=''
+	while [[ $# -ne 0 ]]; do
+		item="$1"
+		shift
+		case "$item" in
+		'--help' | '-h') help ;;
+		'--'*) help 'An unrecognised flag was provided: ' --variable-value={item} ;;
+		*)
+			if [[ -z $action ]]; then
+				action="$item"
+			else
+				help 'An unrecognised argument was provided: ' --variable-value={item}
+			fi
+			;;
+		esac
+	done
+
+	# assert action
+	if [[ -z $action ]]; then
+		help --help='An <action> must be provided.'
+	fi
+	if [[ ! $action =~ ^(install|update|clean)$ ]]; then
+		help --help='An unrecognised <action> was provided: ' --variable-value={action}
+	fi
+
+	# generate log title
+	local action_title
+	action_title="$(__get_uppercase_first_letter -- "$action")"
+	action_title+=' System'
+
+	# =====================================
+	# Action
+
+	# log
+	__print_style --h1="$action_title"
+
+	# action
+	if [[ $action =~ ^(install|update)$ ]]; then
+		# pre-requisites
+		is-internet-working
+
+		# update dorothy
+		if confirm --linger --negative --ppid=$$ -- 'Update Dorothy?'; then
+			dorothy update
+		fi
+
+		# system
+		if __is_macos; then
+			setup-mac "$action"
+		elif __is_linux; then
+			setup-linux "$action"
+		fi
+
+		# windows
+		if is-system --scoop; then
+			scoop update
+			scoop update --all
+		fi
+		if is-system --winget; then
+			winget.exe upgrade --all --accept-package-agreements --accept-source-agreements
+		fi
+
+		# ecosystem
+		# don't setup-dns, as it can cause issues on fragile environments
+		# let users call it themselves
+		setup-git "$action"
+		setup-rust "$action"
+		setup-node "$action"
+		setup-go "$action"
+		setup-ruby "$action"
+		setup-python "$action"
+		setup-bin
+		if [[ $action == 'install' ]]; then
+			setup-utils # @todo update `setup-util` to support `--update` which only updates, doesn't install, then do `setup-utils --update` accordingly
+		fi
+
+		# extras
+		if [[ $action == 'install' ]]; then
+			if __is_macos; then
+				# mac restore
+				if confirm --linger --bool --ppid=$$ -- 'Would you like restore from backup?'; then
+					setup-mac restore
+				fi
+
+				# mac settings
+				if confirm --linger --bool --ppid=$$ -- 'Would you like configure macOS settings?'; then
+					setup-mac settings
+				fi
+			elif __is_linux; then
+				# linux fonts
+				if confirm --linger --bool --ppid=$$ -- 'Would you like to install Nerd Fonts?'; then
+					setup-util-nerd-fonts
+				fi
+			fi
+
+			# shell
+			setup-shell
+		fi
+	fi
+
+	# clean
+	function clean_dirs {
+		local caches recreate
+		caches=(
+			"$HOME/Library/Application Support/Plex Media Server/Updates"
+			"$HOME/Library/Application Support/Spotify/PersistentCache/Update"
+			"$XDG_CACHE_HOME"
+		)
+		recreate=(
+			"$XDG_CACHE_HOME"
+			# "$XDG_CACHE_HOME/gems"
+			# "$XDG_CACHE_HOME/pip/http"
+		)
+		fs-remove --quiet --no-confirm --elevate -- "${caches[@]}" || :
+		__mkdirp "${recreate[@]}"
+	}
+	eval_helper --quiet --wrap --shapeshifter \
+		--pending="$(__print_style --bold="Cleaning directory caches...")" \
+		--success="$(__print_style --success="Cleaned directory caches.")" \
+		--failure="$(__print_style --error="Failed to clean directory caches.")" -- \
+		clean_dirs
+
+	# npm
+	if __command_exists -- npm; then
+		eval_helper --quiet --wrap --shapeshifter \
+			--pending="$(__print_style --bold="Cleaning npm...")" \
+			--success="$(__print_style --success="Cleaned npm.")" \
+			--failure="$(__print_style --error="Failed to clean npm.")" -- \
+			nvm-env -- npm cache clean --force || :
+	fi
+
+	# operating system
+	if __is_macos; then
+		setup-mac clean
+	elif __is_linux; then
+		setup-linux clean
+	fi
+
+	# log
+	__print_style --g1="$action_title"
+)
+
+# fire if invoked standalone
+if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
+	if [[ $* == '--test' ]]; then
+		setup_system_test
+	else
+		setup_system "$@"
+	fi
+fi
