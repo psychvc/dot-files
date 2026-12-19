@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Compatibility name; discovery, refresh and phone recovery live in the client.
+exec token-exchange google ensure --for adc "$@"

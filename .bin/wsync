@@ -1,0 +1,2067 @@
+#!/usr/bin/python3
+
+"""wsync: plan-first workspace sync tool.
+
+Current status:
+- Python CLI for pull/push/doctor
+- path/profile target resolution
+- Git root detection
+- mixed-tree planning with nested Git repos excluded from plain-dir chunks unless force-git is active
+- force-git rsync mode for whole-directory syncs including .git metadata
+- plan file generation in ~/.local/state/wsync/runs/<run-id>/plan.txt
+- doctor command for local/remote prerequisites
+- portable rsync dry-run previews for plain-dir and repo-overlay chunks
+- confirm-to-apply flow with editable plan
+- vendored tomli fallback for Python 3.9
+- simple progress output on interactive runs
+"""
+
+import fnmatch
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+DEFAULT_RSYNC_CANDIDATES = [
+    "/opt/homebrew/bin/rsync",
+    "/usr/local/bin/rsync",
+    "/usr/bin/rsync",
+]
+
+DEFAULT_COMMON_EXCLUDES = [
+    ".DS_Store",
+    ".direnv/",
+    ".terraform/",
+    "__pycache__/",
+    ".cache/",
+]
+
+MAX_SCAN_DIRS = 10_000
+MAX_PREVIEW_LINES = 40
+DEFAULT_REPO_INCLUDES = [".peek/***"]
+SEND_CHUNK_BYTES = 1024 * 1024
+DEFAULT_SEND_DIR = "~/transfer"
+
+REMOTE_OVERLAY_LIST_SCRIPT = r'''
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+
+repo = os.path.realpath(sys.argv[1])
+includes = json.loads(sys.argv[2])
+
+
+def run(args):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def tracked_paths(repo_root):
+    result = run(["git", "-C", repo_root, "ls-files", "-z"])
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "git ls-files failed")
+    return {path for path in result.stdout.split("\0") if path}
+
+
+def untracked_paths(repo_root):
+    result = run(["git", "-C", repo_root, "ls-files", "--others", "--exclude-standard", "-z"])
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "git ls-files --others failed")
+    return {path for path in result.stdout.split("\0") if path}
+
+
+def collect_subtree(repo_root, rel_path):
+    target = os.path.join(repo_root, rel_path)
+    if not (os.path.exists(target) or os.path.islink(target)):
+        return set()
+    results = set()
+    if os.path.islink(target) or os.path.isfile(target):
+        results.add(rel_path)
+        return results
+    for current_root, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        rel_root = os.path.relpath(current_root, repo_root)
+        if rel_root == '.':
+            rel_root = ''
+        keep = []
+        for dirname in dirnames:
+            candidate = os.path.join(current_root, dirname)
+            rel = os.path.join(rel_root, dirname) if rel_root else dirname
+            rel = rel.replace(os.sep, '/')
+            if os.path.islink(candidate):
+                results.add(rel)
+            else:
+                keep.append(dirname)
+        dirnames[:] = keep
+        for filename in filenames:
+            rel = os.path.join(rel_root, filename) if rel_root else filename
+            results.add(rel.replace(os.sep, '/'))
+    return results
+
+
+def collect_matches(repo_root, pattern):
+    pattern = pattern.replace('\\', '/')
+    if pattern.endswith('/***'):
+        base = pattern[:-4].rstrip('/')
+        return collect_subtree(repo_root, base)
+    if not any(ch in pattern for ch in '*?[]'):
+        return collect_subtree(repo_root, pattern)
+    results = set()
+    for current_root, dirnames, filenames in os.walk(repo_root, topdown=True, followlinks=False):
+        rel_root = os.path.relpath(current_root, repo_root)
+        if rel_root == '.':
+            rel_root = ''
+        keep = []
+        for dirname in dirnames:
+            candidate = os.path.join(current_root, dirname)
+            rel = os.path.join(rel_root, dirname) if rel_root else dirname
+            rel = rel.replace(os.sep, '/')
+            if os.path.islink(candidate):
+                if fnmatch.fnmatch(rel, pattern):
+                    results.add(rel)
+            else:
+                keep.append(dirname)
+        dirnames[:] = keep
+        for filename in filenames:
+            rel = os.path.join(rel_root, filename) if rel_root else filename
+            rel = rel.replace(os.sep, '/')
+            if fnmatch.fnmatch(rel, pattern):
+                results.add(rel)
+    return results
+
+
+tracked = tracked_paths(repo)
+results = set(untracked_paths(repo))
+for pattern in includes:
+    results.update(path for path in collect_matches(repo, pattern) if path not in tracked and not path.startswith('.git/'))
+for path in sorted(path for path in results if path and path not in tracked and not path.startswith('.git/')):
+    print(path)
+'''
+
+
+class UserError(Exception):
+    pass
+
+
+@dataclass
+class Command:
+    action: str
+    target: Optional[str] = None
+    force_git: bool = False
+    dest: Optional[str] = None
+
+
+@dataclass
+class RootSpec:
+    path: Path
+    source: str
+    includes: List[str] = field(default_factory=list)
+    excludes: List[str] = field(default_factory=list)
+    presets: List[str] = field(default_factory=list)
+
+
+@dataclass
+class Target:
+    kind: str
+    label: str
+    roots: List[RootSpec]
+
+
+@dataclass
+class GitSnapshot:
+    repo_path: Path
+    branch: str
+    head: str
+    upstream: Optional[str]
+    ahead: Optional[int]
+    behind: Optional[int]
+    tracked_dirty: int
+    untracked: int
+    detached: bool
+    available: bool = True
+    error: Optional[str] = None
+
+
+@dataclass
+class PlanChunk:
+    chunk_type: str
+    path: Path
+    direction: str
+    summary: str
+    lines: List[str] = field(default_factory=list)
+    applyable: bool = False
+    apply_error: Optional[str] = None
+    status: str = "planned"
+    chunk_id: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def render(self) -> str:
+        applyable_value = "yes" if self.applyable else "no"
+        body = [
+            "=== {} ===".format(self.chunk_id),
+            "type = {}".format(self.chunk_type),
+            "path = {}".format(self.path),
+            "direction = {}".format(self.direction),
+            "status = {}".format(self.status),
+            "applyable = {}".format(applyable_value),
+            "summary = {}".format(self.summary),
+        ]
+        if self.apply_error:
+            body.append("apply error = {}".format(self.apply_error))
+        if self.lines:
+            body.append("")
+            body.extend(self.lines)
+        return "\n".join(body)
+
+
+@dataclass
+class Plan:
+    run_id: str
+    action: str
+    target_label: str
+    plan_path: Path
+    chunks: List[PlanChunk] = field(default_factory=list)
+
+    def render(self) -> str:
+        header = [
+            "# wsync plan",
+            "run_id = {}".format(self.run_id),
+            "action = {}".format(self.action),
+            "target = {}".format(self.target_label),
+            "generated_at = {}".format(datetime.now().isoformat(timespec="seconds")),
+            "chunk_count = {}".format(len(self.chunks)),
+            "confirm_to_apply = true",
+        ]
+        chunks_text = "\n\n\n".join(chunk.render() for chunk in self.chunks)
+        if not chunks_text:
+            chunks_text = "# no chunks generated"
+        return "\n".join(header) + "\n\n\n" + chunks_text + "\n"
+
+
+@dataclass
+class DoctorCheck:
+    name: str
+    status: str
+    detail: str
+
+
+@dataclass
+class RsyncPreview:
+    available: bool
+    command: List[str]
+    changed_lines: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+    returncode: Optional[int] = None
+
+
+@dataclass
+class Config:
+    config_home: Path
+    config_path: Path
+    profiles_dir: Path
+    data: Dict[str, Any]
+    parser_name: Optional[str]
+
+    @classmethod
+    def load(cls) -> "Config":
+        config_home = Path(os.environ.get("WSYNC_CONFIG_HOME", "~/.config/wsync")).expanduser()
+        config_path = config_home / "config.toml"
+        profiles_dir = config_home / "profiles"
+        data: Dict[str, Any] = {}
+        parser_name = detect_toml_parser_name()
+
+        if config_path.exists():
+            data = load_toml_file(config_path)
+
+        return cls(
+            config_home=config_home,
+            config_path=config_path,
+            profiles_dir=profiles_dir,
+            data=data,
+            parser_name=parser_name,
+        )
+
+    def machines(self) -> Dict[str, Any]:
+        return self.data.get("machines", {})
+
+    def machine(self, hostname: str) -> Dict[str, Any]:
+        return self.machines().get(hostname, {})
+
+    def peer_for(self, hostname: str) -> Optional[str]:
+        env_peer = os.environ.get("WSYNC_PEER")
+        if env_peer:
+            return env_peer
+        machine = self.machine(hostname)
+        peer = machine.get("peer")
+        return str(peer) if peer else None
+
+    def ssh_host_for(self, hostname: str) -> Optional[str]:
+        env_host = os.environ.get("WSYNC_SSH_HOST")
+        if env_host:
+            return env_host
+        machine = self.machine(hostname)
+        ssh_host = machine.get("ssh_host")
+        if ssh_host:
+            return str(ssh_host)
+        return self.peer_for(hostname)
+
+    def rsync_candidates(self) -> List[str]:
+        env = os.environ.get("WSYNC_RSYNC")
+        if env:
+            return [env]
+        defaults = self.data.get("defaults", {})
+        configured = defaults.get("rsync_candidates") or DEFAULT_RSYNC_CANDIDATES
+        return [str(item) for item in configured]
+
+    def common_excludes(self) -> List[str]:
+        defaults = self.data.get("defaults", {})
+        excludes = defaults.get("excludes", {})
+        common = excludes.get("common") or DEFAULT_COMMON_EXCLUDES
+        return [str(item) for item in common]
+
+    def preset_excludes(self, preset_names: Sequence[str]) -> List[str]:
+        presets = self.data.get("presets", {})
+        values: List[str] = []
+        for preset_name in preset_names:
+            preset = presets.get(preset_name, {})
+            values.extend(str(item) for item in preset.get("excludes", []))
+        return unique(values)
+
+    def load_profile(self, name: str) -> Target:
+        profile_path = self.profiles_dir / (name + ".toml")
+        if not profile_path.exists():
+            raise UserError("Unknown profile: {}".format(name))
+
+        profile_data = load_toml_file(profile_path)
+        roots_data = profile_data.get("roots")
+        if not isinstance(roots_data, list) or not roots_data:
+            raise UserError("Profile {} has no [[roots]] entries".format(name))
+
+        roots: List[RootSpec] = []
+        for item in roots_data:
+            if not isinstance(item, dict) or "path" not in item:
+                raise UserError("Profile {} contains an invalid root entry".format(name))
+            root_path = expand_path(str(item["path"]))
+            roots.append(
+                RootSpec(
+                    path=root_path,
+                    source="profile:{}".format(name),
+                    includes=[str(value) for value in item.get("includes", [])],
+                    excludes=[str(value) for value in item.get("excludes", [])],
+                    presets=[str(value) for value in item.get("presets", [])],
+                )
+            )
+
+        label = str(profile_data.get("name") or name)
+        return Target(kind="profile", label=label, roots=roots)
+
+    def has_profile(self, name: str) -> bool:
+        return (self.profiles_dir / (name + ".toml")).exists()
+
+
+def detect_toml_parser_name() -> Optional[str]:
+    try:
+        import tomllib  # type: ignore
+
+        return "tomllib"
+    except ImportError:
+        pass
+
+    vendor_dir = Path(__file__).resolve().parent / "_vendor"
+    if vendor_dir.exists():
+        sys.path.insert(0, str(vendor_dir))
+
+    try:
+        import tomli  # type: ignore
+
+        return "tomli"
+    except ImportError:
+        return None
+
+
+def load_toml_file(path: Path) -> Dict[str, Any]:
+    try:
+        import tomllib  # type: ignore
+
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except ImportError:
+        pass
+
+    vendor_dir = Path(__file__).resolve().parent / "_vendor"
+    if vendor_dir.exists():
+        sys.path.insert(0, str(vendor_dir))
+
+    try:
+        import tomli  # type: ignore
+    except ImportError:
+        raise UserError(
+            "Cannot parse TOML config at {}. Python 3.11+ provides tomllib, "
+            "or you can vendor tomli into .bin/_vendor/.".format(path)
+        )
+
+    with path.open("rb") as handle:
+        return tomli.load(handle)
+
+
+def parse_cli(argv: Sequence[str]) -> Command:
+    force_git = "--force-git" in argv
+    args = [arg for arg in argv if arg != "--force-git"]
+
+    if not args:
+        return Command(action="pull", target=None, force_git=force_git)
+
+    first = args[0]
+    if first in ("-h", "--help", "help"):
+        print_help()
+        raise SystemExit(0)
+
+    if first.startswith("-"):
+        raise UserError("Unknown option: {}".format(first))
+
+    if first == "doctor":
+        if force_git:
+            raise UserError("--force-git cannot be used with doctor")
+        if len(args) != 1:
+            raise UserError("Usage: wsync doctor")
+        return Command(action="doctor")
+
+    if first == "peer":
+        if force_git:
+            raise UserError("--force-git cannot be used with peer")
+        if len(args) != 1:
+            raise UserError("Usage: wsync peer")
+        return Command(action="peer")
+
+    if first == "send":
+        if force_git:
+            raise UserError("--force-git cannot be used with send")
+        if len(args) not in (2, 3):
+            raise UserError("Usage: wsync send <file> [remote-dir]")
+        return Command(action="send", target=args[1], dest=args[2] if len(args) == 3 else None)
+
+    if first in ("pull", "push"):
+        if len(args) > 2:
+            raise UserError("Usage: wsync {} [--force-git] [target]".format(first))
+        return Command(action=first, target=args[1] if len(args) == 2 else None, force_git=force_git)
+
+    if len(args) != 1:
+        raise UserError("Usage: wsync [--force-git] [target] | wsync pull [--force-git] [target] | wsync push [--force-git] [target] | wsync doctor")
+
+    return Command(action="pull", target=first, force_git=force_git)
+
+
+def print_help() -> None:
+    print(
+        "Usage:\n"
+        "  wsync [--force-git]\n"
+        "  wsync [--force-git] <path-or-profile>\n"
+        "  wsync pull [--force-git] [target]\n"
+        "  wsync push [--force-git] [target]\n"
+        "  wsync send <file> [remote-dir]\n"
+        "  wsync doctor\n"
+        "  wsync peer\n\n"
+        "Options:\n"
+        "  --force-git  rsync whole directories, including .git metadata, instead of Git-aware chunks\n\n"
+        "Current behavior:\n"
+        "  - path/profile resolution\n"
+        "  - plan generation\n"
+        "  - force-git whole-directory rsync mode\n"
+        "  - doctor checks\n"
+        "  - send streams one file to the peer, resumable, without a plan\n"
+        "  - peer prints the configured ssh host of the other machine\n"
+        "  - editable plan + confirm-to-apply\n"
+        "  - progress output on stderr when attached to a terminal\n"
+    )
+
+
+def expand_path(raw: str) -> Path:
+    return Path(raw).expanduser().resolve()
+
+
+def current_hostname() -> str:
+    return socket.gethostname().split(".", 1)[0]
+
+
+def progress_enabled() -> bool:
+    return sys.stderr.isatty()
+
+
+def progress(message: str) -> None:
+    if progress_enabled():
+        sys.stderr.write("wsync: {}\n".format(message))
+        sys.stderr.flush()
+
+
+def progress_status(message: str) -> None:
+    if progress_enabled():
+        sys.stderr.write("\rwsync: {}".format(message))
+        sys.stderr.flush()
+
+
+def progress_status_done() -> None:
+    if progress_enabled():
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+
+
+def run_command(
+    args: Sequence[str],
+    cwd: Optional[Path] = None,
+    check: bool = False,
+    timeout: Optional[int] = None,
+    errors: str = "strict",
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        list(args),
+        cwd=str(cwd) if cwd else None,
+        check=check,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors=errors,
+        timeout=timeout,
+    )
+
+
+def run_streaming_command(
+    args: Sequence[str],
+    on_stdout_line: Callable[[str], None],
+) -> subprocess.CompletedProcess:
+    process = subprocess.Popen(
+        list(args),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    stderr_chunks: List[str] = []
+
+    def drain_stderr() -> None:
+        if process.stderr:
+            stderr_chunks.append(process.stderr.read())
+
+    stderr_reader = threading.Thread(target=drain_stderr)
+    stderr_reader.start()
+
+    stdout_lines: List[str] = []
+    if process.stdout:
+        for line in process.stdout:
+            stdout_lines.append(line)
+            on_stdout_line(line.rstrip("\n"))
+
+    returncode = process.wait()
+    stderr_reader.join()
+    return subprocess.CompletedProcess(list(args), returncode, "".join(stdout_lines), "".join(stderr_chunks))
+
+
+def ssh_command(host: str, script: str, timeout: int = 8) -> subprocess.CompletedProcess:
+    return run_command(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            host,
+            "sh",
+            "-lc",
+            script,
+        ],
+        timeout=timeout,
+    )
+
+
+def unique(values: Sequence[str]) -> List[str]:
+    seen = set()
+    result: List[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
+def send_resume_offset(remote_size: int, chunk_bytes: int = SEND_CHUNK_BYTES) -> int:
+    if remote_size <= 0:
+        return 0
+    return remote_size - (remote_size % chunk_bytes)
+
+
+def run_send(ssh_host: str, raw_file: Optional[str], raw_dest: Optional[str]) -> int:
+    source = expand_path(raw_file or "")
+    if not source.is_file():
+        raise UserError("Not a file: {}".format(source))
+
+    remote_dir = (raw_dest or DEFAULT_SEND_DIR).rstrip("/") or "/"
+    remote_path = "{}/{}".format(remote_dir, source.name)
+    quoted_dir = shlex.quote(remote_dir)
+    quoted_path = shlex.quote(remote_path)
+    total = source.stat().st_size
+
+    probe = ssh_command(
+        ssh_host,
+        "mkdir -p {dir} && if [ -f {path} ]; then wc -c < {path}; else echo 0; fi".format(
+            dir=quoted_dir, path=quoted_path
+        ),
+    )
+    if probe.returncode != 0:
+        raise UserError(
+            "ssh to {} failed: {} (unlock the key with ssh-add, then retry)".format(
+                ssh_host, probe.stderr.strip() or "no output"
+            )
+        )
+
+    remote_size = int(probe.stdout.strip() or "0")
+    if remote_size > total:
+        raise UserError(
+            "Remote file is bigger than the local one ({} > {} bytes): remove {}:{} first".format(
+                remote_size, total, ssh_host, remote_path
+            )
+        )
+
+    offset = send_resume_offset(remote_size)
+    if offset == total:
+        print("Already complete: {}:{}".format(ssh_host, remote_path))
+        return 0
+    if remote_size != offset:
+        trim = ssh_command(
+            ssh_host, "dd if=/dev/null of={path} bs=1 seek={offset}".format(path=quoted_path, offset=offset)
+        )
+        if trim.returncode != 0:
+            raise UserError("Could not trim partial remote file: {}".format(trim.stderr.strip() or "no output"))
+
+    print(
+        "Sending {name}: {remaining} of {total} bytes from offset {offset} to {host}:{path}".format(
+            name=source.name, remaining=total - offset, total=total, offset=offset, host=ssh_host, path=remote_path
+        )
+    )
+    process = subprocess.Popen(
+        [
+            "ssh",
+            "-o",
+            "ServerAliveInterval=10",
+            ssh_host,
+            "sh",
+            "-lc",
+            "cat >> {}".format(quoted_path),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    sent = offset
+    try:
+        with source.open("rb") as handle:
+            handle.seek(offset)
+            while True:
+                chunk = handle.read(SEND_CHUNK_BYTES)
+                if not chunk:
+                    break
+                process.stdin.write(chunk)
+                sent += len(chunk)
+                progress_status("sent {:.2f} of {:.2f} GB".format(sent / 1e9, total / 1e9))
+    except BrokenPipeError:
+        pass
+    finally:
+        if process.stdin:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+        returncode = process.wait()
+        progress_status_done()
+
+    if returncode != 0:
+        raise UserError("ssh stream failed with exit code {}; rerun the same command to resume".format(returncode))
+
+    verify = ssh_command(ssh_host, "wc -c < {}".format(quoted_path))
+    remote_final = int(verify.stdout.strip() or "0") if verify.returncode == 0 else -1
+    if remote_final != total:
+        raise UserError(
+            "Size mismatch after send (local {} bytes, remote {}); rerun the same command to resume".format(
+                total, remote_final
+            )
+        )
+
+    print("Sent to {}:{}".format(ssh_host, remote_path))
+    return 0
+
+
+def workspace_anchor(path: Path) -> Path:
+    resolved = path.resolve()
+    return resolved.parent if resolved.is_file() else resolved
+
+
+def find_git_root(path: Path) -> Optional[Path]:
+    anchor = workspace_anchor(path)
+    result = run_command(["git", "-C", str(anchor), "rev-parse", "--show-toplevel"])
+    if result.returncode != 0:
+        return None
+    output = result.stdout.strip()
+    if not output:
+        return None
+    return Path(output).resolve()
+
+
+def resolve_target(config: Config, raw_target: Optional[str]) -> Target:
+    if raw_target is None:
+        base = workspace_anchor(Path.cwd())
+        git_root = find_git_root(base)
+        resolved = git_root or base
+        return Target(
+            kind="path",
+            label=str(resolved),
+            roots=[RootSpec(path=resolved, source="cwd")],
+        )
+
+    if looks_like_path(raw_target):
+        path = expand_path(raw_target)
+        base = workspace_anchor(path)
+        git_root = find_git_root(base)
+        resolved = git_root or base
+        source = "path:{}".format(raw_target)
+        return Target(kind="path", label=str(resolved), roots=[RootSpec(path=resolved, source=source)])
+
+    if config.has_profile(raw_target):
+        return config.load_profile(raw_target)
+
+    candidate = expand_path(raw_target)
+    if candidate.exists():
+        base = workspace_anchor(candidate)
+        git_root = find_git_root(base)
+        resolved = git_root or base
+        return Target(kind="path", label=str(resolved), roots=[RootSpec(path=resolved, source="path:{}".format(raw_target))])
+
+    raise UserError("Unknown target: {} (not a path and no matching profile)".format(raw_target))
+
+
+def looks_like_path(value: str) -> bool:
+    return value.startswith(("/", "~", "./", "../")) or "/" in value
+
+
+def state_root() -> Path:
+    return Path(os.environ.get("WSYNC_STATE_HOME", "~/.local/state/wsync")).expanduser()
+
+
+def create_run_dir() -> Tuple[str, Path, Path]:
+    root = state_root()
+    runs_dir = root / "runs"
+    logs_dir = root / "logs"
+    locks_dir = root / "locks"
+    for directory in (runs_dir, logs_dir, locks_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    run_id = "{}-{}".format(datetime.now().strftime("%Y%m%d-%H%M%S"), os.getpid())
+    run_dir = runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = run_dir / "plan.txt"
+    return run_id, run_dir, plan_path
+
+
+def resolve_rsync(config: Config) -> Tuple[Optional[str], Optional[str]]:
+    for candidate in config.rsync_candidates():
+        candidate_path = Path(candidate)
+        if candidate_path.exists() and os.access(str(candidate_path), os.X_OK):
+            version = first_line(run_command([str(candidate_path), "--version"]).stdout)
+            return str(candidate_path), version
+
+    which = shutil.which("rsync")
+    if which:
+        version = first_line(run_command([which, "--version"]).stdout)
+        return which, version
+
+    return None, None
+
+
+def first_line(text: str) -> Optional[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[0] if lines else None
+
+
+def remote_path_spec(host: str, path: Path) -> str:
+    return "{}:{}".format(host, shlex.quote(str(path)))
+
+
+def portable_rsync_args(rsync_path: str, dry_run: bool = True) -> List[str]:
+    args = [rsync_path, "-a"]
+    if dry_run:
+        args.append("-n")
+    args.extend(["-i", "-z", "--timeout=60", "-e", "ssh"])
+    return args
+
+
+def build_plain_dir_rsync_command(
+    action: str,
+    root_path: Path,
+    ssh_host: Optional[str],
+    rsync_path: Optional[str],
+    excludes: Sequence[str],
+    nested_git_roots: Sequence[Path],
+    dry_run: bool,
+) -> Tuple[Optional[List[str]], Optional[str]]:
+    if not ssh_host:
+        return None, "peer host is unconfigured"
+    if not rsync_path:
+        return None, "rsync is unavailable locally"
+
+    command = portable_rsync_args(rsync_path, dry_run=dry_run)
+    for pattern in excludes:
+        command.append("--exclude={}".format(pattern))
+    for nested in nested_git_roots:
+        try:
+            rel = nested.relative_to(root_path).as_posix().rstrip("/") + "/"
+            command.append("--exclude=/{}".format(rel))
+        except ValueError:
+            continue
+
+    source = remote_path_spec(ssh_host, root_path) + "/" if action == "pull" else str(root_path) + "/"
+    dest = str(root_path) + "/" if action == "pull" else remote_path_spec(ssh_host, root_path)
+    command.extend([source, dest])
+    return command, None
+
+
+def build_repo_overlay_rsync_command(
+    action: str,
+    repo_root: Path,
+    ssh_host: Optional[str],
+    rsync_path: Optional[str],
+    files_from_path: Path,
+    dry_run: bool,
+) -> Tuple[Optional[List[str]], Optional[str]]:
+    if not ssh_host:
+        return None, "peer host is unconfigured"
+    if not rsync_path:
+        return None, "rsync is unavailable locally"
+
+    command = portable_rsync_args(rsync_path, dry_run=dry_run)
+    command.append("--files-from={}".format(files_from_path))
+    source = remote_path_spec(ssh_host, repo_root) if action == "pull" else str(repo_root) + "/"
+    dest = str(repo_root) + "/" if action == "pull" else remote_path_spec(ssh_host, repo_root)
+    command.extend([source, dest])
+    return command, None
+
+
+def limit_preview_lines(lines: Sequence[str], limit: int = MAX_PREVIEW_LINES) -> List[str]:
+    if len(lines) <= limit:
+        return list(lines)
+    return list(lines[:limit]) + ["... {} more line(s) omitted".format(len(lines) - limit)]
+
+
+def tracked_paths_local(repo_root: Path) -> Tuple[Set[str], Optional[str]]:
+    result = run_command(["git", "-C", str(repo_root), "ls-files", "-z"])
+    if result.returncode != 0:
+        return set(), first_line(result.stderr) or "git ls-files failed"
+    return {path for path in result.stdout.split("\0") if path}, None
+
+
+def untracked_paths_local(repo_root: Path) -> Tuple[List[str], Optional[str]]:
+    result = run_command(["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard", "-z"])
+    if result.returncode != 0:
+        return [], first_line(result.stderr) or "git ls-files --others failed"
+    return sorted(path for path in result.stdout.split("\0") if path), None
+
+
+def collect_subtree_paths(repo_root: Path, rel_path: str) -> Set[str]:
+    rel_path = rel_path.strip("/")
+    target = repo_root / rel_path if rel_path else repo_root
+    if not (target.exists() or target.is_symlink()):
+        return set()
+
+    results: Set[str] = set()
+    if target.is_symlink() or target.is_file():
+        if rel_path:
+            results.add(rel_path)
+        return results
+
+    for current_root, dirnames, filenames in os.walk(str(target), topdown=True, followlinks=False):
+        current = Path(current_root)
+        rel_root_path = current.relative_to(repo_root)
+        keep: List[str] = []
+        for dirname in dirnames:
+            candidate = current / dirname
+            rel = (rel_root_path / dirname).as_posix()
+            if candidate.is_symlink():
+                results.add(rel)
+            else:
+                keep.append(dirname)
+        dirnames[:] = keep
+        for filename in filenames:
+            results.add((rel_root_path / filename).as_posix())
+    return results
+
+
+def match_include_paths(repo_root: Path, pattern: str) -> Set[str]:
+    normalized = pattern.replace("\\", "/")
+    if normalized.endswith("/***"):
+        base = normalized[:-4].rstrip("/")
+        return collect_subtree_paths(repo_root, base)
+
+    if not any(char in normalized for char in "*?[]"):
+        return collect_subtree_paths(repo_root, normalized)
+
+    results: Set[str] = set()
+    for current_root, dirnames, filenames in os.walk(str(repo_root), topdown=True, followlinks=False):
+        current = Path(current_root)
+        rel_root = current.relative_to(repo_root)
+        keep: List[str] = []
+        for dirname in dirnames:
+            candidate = current / dirname
+            rel = (rel_root / dirname).as_posix()
+            if candidate.is_symlink():
+                if fnmatch.fnmatch(rel, normalized):
+                    results.add(rel)
+            else:
+                keep.append(dirname)
+        dirnames[:] = keep
+        for filename in filenames:
+            rel = (rel_root / filename).as_posix()
+            if fnmatch.fnmatch(rel, normalized):
+                results.add(rel)
+    return results
+
+
+def overlay_paths_local(repo_root: Path, include_patterns: Sequence[str]) -> Tuple[List[str], Optional[str]]:
+    tracked, tracked_error = tracked_paths_local(repo_root)
+    if tracked_error:
+        return [], tracked_error
+
+    untracked, untracked_error = untracked_paths_local(repo_root)
+    if untracked_error:
+        return [], untracked_error
+
+    results: Set[str] = {path for path in untracked if not path.startswith(".git/")}
+    for pattern in include_patterns:
+        results.update(path for path in match_include_paths(repo_root, pattern) if path not in tracked and not path.startswith(".git/"))
+    return sorted(results), None
+
+
+def overlay_paths_remote(ssh_host: str, repo_root: Path, include_patterns: Sequence[str]) -> Tuple[List[str], Optional[str]]:
+    args = ["/usr/bin/python3", "-c", REMOTE_OVERLAY_LIST_SCRIPT, str(repo_root), json.dumps(list(include_patterns))]
+    remote_command = " ".join(shlex.quote(arg) for arg in args)
+    result = ssh_command(ssh_host, remote_command, timeout=20)
+    if result.returncode != 0:
+        detail = first_line(result.stderr) or first_line(result.stdout) or "remote overlay collection failed"
+        return [], detail
+    return sorted(line.strip() for line in result.stdout.splitlines() if line.strip()), None
+
+
+def count_untracked_files(repo_root: Path) -> Tuple[int, Optional[str]]:
+    files, error = untracked_paths_local(repo_root)
+    return len(files), error
+
+
+def write_list_file(path: Path, items: Sequence[str]) -> None:
+    path.write_text("".join(item + "\n" for item in items))
+
+
+def run_rsync_preview(command: List[str]) -> RsyncPreview:
+    result = run_command(command, timeout=120, errors="replace")
+    stdout_lines = [line for line in result.stdout.splitlines() if line.strip()]
+    changed_lines = [line for line in stdout_lines if not line.startswith("sending ") and not line.startswith("sent ")]
+    if result.returncode in (0,):
+        return RsyncPreview(available=True, command=command, changed_lines=changed_lines, returncode=result.returncode)
+    detail = first_line(result.stderr) or first_line(result.stdout) or "rsync preview failed"
+    return RsyncPreview(
+        available=False,
+        command=command,
+        changed_lines=changed_lines,
+        error=detail,
+        returncode=result.returncode,
+    )
+
+
+def collect_git_snapshot_local(repo_root: Path) -> GitSnapshot:
+    branch_result = run_command(["git", "-C", str(repo_root), "symbolic-ref", "--quiet", "--short", "HEAD"])
+    detached = branch_result.returncode != 0
+    branch = branch_result.stdout.strip() if not detached else "DETACHED"
+
+    head_result = run_command(["git", "-C", str(repo_root), "rev-parse", "HEAD"])
+    if head_result.returncode != 0:
+        return GitSnapshot(
+            repo_path=repo_root,
+            branch=branch,
+            head="unknown",
+            upstream=None,
+            ahead=None,
+            behind=None,
+            tracked_dirty=0,
+            untracked=0,
+            detached=detached,
+            available=False,
+            error=first_line(head_result.stderr) or "git rev-parse HEAD failed",
+        )
+
+    upstream_result = run_command(
+        ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]
+    )
+    upstream = upstream_result.stdout.strip() if upstream_result.returncode == 0 else None
+
+    status_result = run_command(["git", "-C", str(repo_root), "status", "--porcelain"])
+    tracked_dirty = 0
+    untracked = 0
+    for line in status_result.stdout.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("?? "):
+            untracked += 1
+        else:
+            tracked_dirty += 1
+
+    ahead = None
+    behind = None
+    if upstream:
+        counts_result = run_command(["git", "-C", str(repo_root), "rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+        if counts_result.returncode == 0:
+            parts = counts_result.stdout.strip().replace("\t", " ").split()
+            if len(parts) >= 2:
+                ahead = safe_int(parts[0])
+                behind = safe_int(parts[1])
+
+    return GitSnapshot(
+        repo_path=repo_root,
+        branch=branch,
+        head=head_result.stdout.strip(),
+        upstream=upstream,
+        ahead=ahead,
+        behind=behind,
+        tracked_dirty=tracked_dirty,
+        untracked=untracked,
+        detached=detached,
+    )
+
+
+def collect_git_snapshot_remote(ssh_host: str, repo_root: Path) -> GitSnapshot:
+    repo_q = shlex.quote(str(repo_root))
+    script = "\n".join(
+        [
+            "repo={}".format(repo_q),
+            "if ! git -C \"$repo\" rev-parse --is-inside-work-tree >/dev/null 2>&1; then",
+            "  echo '__WSYNC_ERROR__=not-a-repo'",
+            "  exit 12",
+            "fi",
+            "branch=$(git -C \"$repo\" symbolic-ref --quiet --short HEAD 2>/dev/null || printf 'DETACHED')",
+            "head=$(git -C \"$repo\" rev-parse HEAD 2>/dev/null || printf '')",
+            "upstream=$(git -C \"$repo\" rev-parse --abbrev-ref --symbolic-full-name @{upstream} 2>/dev/null || printf '')",
+            "tracked_dirty=$(git -C \"$repo\" status --porcelain 2>/dev/null | awk 'NF && $1 != \"??\" { c++ } END { print c + 0 }')",
+            "untracked=$(git -C \"$repo\" status --porcelain 2>/dev/null | awk '$1 == \"??\" { c++ } END { print c + 0 }')",
+            "ahead=''",
+            "behind=''",
+            "if [ -n \"$upstream\" ]; then",
+            "  counts=$(git -C \"$repo\" rev-list --left-right --count HEAD...@{upstream} 2>/dev/null || printf '')",
+            "  if [ -n \"$counts\" ]; then",
+            "    ahead=$(printf '%s' \"$counts\" | awk '{print $1}')",
+            "    behind=$(printf '%s' \"$counts\" | awk '{print $2}')",
+            "  fi",
+            "fi",
+            "printf 'branch=%s\n' \"$branch\"",
+            "printf 'head=%s\n' \"$head\"",
+            "printf 'upstream=%s\n' \"$upstream\"",
+            "printf 'tracked_dirty=%s\n' \"$tracked_dirty\"",
+            "printf 'untracked=%s\n' \"$untracked\"",
+            "printf 'ahead=%s\n' \"$ahead\"",
+            "printf 'behind=%s\n' \"$behind\"",
+        ]
+    )
+
+    result = ssh_command(ssh_host, script)
+    if result.returncode != 0:
+        return GitSnapshot(
+            repo_path=repo_root,
+            branch="unknown",
+            head="unknown",
+            upstream=None,
+            ahead=None,
+            behind=None,
+            tracked_dirty=0,
+            untracked=0,
+            detached=False,
+            available=False,
+            error=first_line(result.stderr) or first_line(result.stdout) or "ssh remote git snapshot failed",
+        )
+
+    values: Dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+
+    branch = values.get("branch", "unknown")
+    return GitSnapshot(
+        repo_path=repo_root,
+        branch=branch,
+        head=values.get("head", "unknown"),
+        upstream=values.get("upstream") or None,
+        ahead=safe_int_or_none(values.get("ahead")),
+        behind=safe_int_or_none(values.get("behind")),
+        tracked_dirty=safe_int(values.get("tracked_dirty", "0")),
+        untracked=safe_int(values.get("untracked", "0")),
+        detached=(branch == "DETACHED"),
+        available=True,
+    )
+
+
+def safe_int(value: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def safe_int_or_none(value: Optional[str]) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def classify_worktree(local: GitSnapshot, peer: Optional[GitSnapshot]) -> Tuple[str, bool]:
+    reasons: List[str] = []
+    applyable = False
+
+    if not peer or not peer.available:
+        reasons.append("peer worktree inspection unavailable")
+        return "; ".join(reasons), False
+
+    if local.detached or peer.detached:
+        reasons.append("detached HEAD present")
+        return "; ".join(reasons), False
+
+    if local.tracked_dirty or local.untracked:
+        reasons.append("local worktree is dirty")
+    if peer.tracked_dirty or peer.untracked:
+        reasons.append("peer worktree is dirty")
+
+    if reasons:
+        return "; ".join(reasons), False
+
+    if local.branch != peer.branch:
+        reasons.append("different branches checked out (local={}, peer={})".format(local.branch, peer.branch))
+        return "; ".join(reasons), True
+
+    if local.head == peer.head:
+        reasons.append("same branch and same commit")
+        return "; ".join(reasons), False
+
+    reasons.append("same branch but different commits")
+    applyable = True
+    return "; ".join(reasons), applyable
+
+
+def format_snapshot(prefix: str, snapshot: Optional[GitSnapshot]) -> List[str]:
+    if snapshot is None:
+        return ["- {}: unavailable".format(prefix)]
+    if not snapshot.available:
+        detail = snapshot.error or "unknown error"
+        return ["- {}: unavailable ({})".format(prefix, detail)]
+
+    lines = [
+        "- {} branch: {}".format(prefix, snapshot.branch),
+        "- {} head: {}".format(prefix, snapshot.head),
+        "- {} upstream: {}".format(prefix, snapshot.upstream or "none"),
+        "- {} ahead/behind: {}/{}".format(
+            prefix,
+            "?" if snapshot.ahead is None else snapshot.ahead,
+            "?" if snapshot.behind is None else snapshot.behind,
+        ),
+        "- {} dirty tracked files: {}".format(prefix, snapshot.tracked_dirty),
+        "- {} untracked files: {}".format(prefix, snapshot.untracked),
+    ]
+    return lines
+
+
+def scan_nested_git_roots(root: Path) -> Tuple[List[Path], bool]:
+    nested: List[Path] = []
+    visited = 0
+    truncated = False
+
+    for current_root, dirnames, _filenames in os.walk(str(root), topdown=True, followlinks=False):
+        visited += 1
+        if visited > MAX_SCAN_DIRS:
+            truncated = True
+            break
+
+        current = Path(current_root)
+        filtered_dirnames = []
+        for dirname in dirnames:
+            candidate = current / dirname
+            if candidate.is_symlink():
+                continue
+            if dirname == ".git":
+                nested.append(current.resolve())
+                filtered_dirnames = []
+                break
+            filtered_dirnames.append(dirname)
+        dirnames[:] = filtered_dirnames
+
+    nested = [path for path in unique([str(path) for path in nested])]
+    return [Path(path) for path in nested if path != root], truncated
+
+
+def merge_excludes(config: Config, root: RootSpec) -> List[str]:
+    merged = []
+    merged.extend(config.common_excludes())
+    merged.extend(config.preset_excludes(root.presets))
+    merged.extend(root.excludes)
+    return unique(merged)
+
+
+def is_git_metadata_exclude(pattern: str) -> bool:
+    normalized = pattern.replace("\\", "/").strip("/")
+    return any(part == ".git" for part in normalized.split("/"))
+
+
+def merge_repo_includes(root: RootSpec) -> List[str]:
+    return unique(list(DEFAULT_REPO_INCLUDES) + list(root.includes))
+
+
+def plain_dir_preview(
+    action: str,
+    root_path: Path,
+    ssh_host: Optional[str],
+    rsync_path: Optional[str],
+    excludes: Sequence[str],
+    nested_git_roots: Sequence[Path],
+) -> RsyncPreview:
+    command, error = build_plain_dir_rsync_command(
+        action,
+        root_path,
+        ssh_host,
+        rsync_path,
+        excludes,
+        nested_git_roots,
+        dry_run=True,
+    )
+    if error or command is None:
+        return RsyncPreview(available=False, command=[], error=error or "plain-dir preview command build failed")
+    return run_rsync_preview(command)
+
+
+def repo_overlay_preview(
+    action: str,
+    root: RootSpec,
+    repo_root: Path,
+    ssh_host: Optional[str],
+    rsync_path: Optional[str],
+    work_dir: Path,
+) -> Tuple[List[str], Optional[str], Optional[RsyncPreview], Optional[List[str]], List[str]]:
+    include_patterns = merge_repo_includes(root)
+
+    if action == "pull":
+        if not ssh_host:
+            return [], "peer host is unconfigured", None, None, include_patterns
+        overlay_paths, overlay_error = overlay_paths_remote(ssh_host, repo_root, include_patterns)
+    else:
+        overlay_paths, overlay_error = overlay_paths_local(repo_root, include_patterns)
+
+    if overlay_error:
+        return [], overlay_error, None, None, include_patterns
+    if not overlay_paths:
+        return [], None, None, None, include_patterns
+
+    files_from_path = work_dir / ("repo-overlay-{}-files.txt".format(repo_root.name))
+    write_list_file(files_from_path, overlay_paths)
+
+    preview_command, preview_error = build_repo_overlay_rsync_command(
+        action,
+        repo_root,
+        ssh_host,
+        rsync_path,
+        files_from_path,
+        dry_run=True,
+    )
+    apply_command, apply_error = build_repo_overlay_rsync_command(
+        action,
+        repo_root,
+        ssh_host,
+        rsync_path,
+        files_from_path,
+        dry_run=False,
+    )
+    if preview_error or preview_command is None:
+        return overlay_paths, preview_error, None, apply_command, include_patterns
+    if apply_error:
+        return overlay_paths, apply_error, run_rsync_preview(preview_command), None, include_patterns
+
+    return overlay_paths, None, run_rsync_preview(preview_command), apply_command, include_patterns
+
+
+def build_plan(
+    action: str,
+    target: Target,
+    config: Config,
+    ssh_host: Optional[str],
+    plan_path: Path,
+    run_id: str,
+    force_git: bool = False,
+) -> Plan:
+    plan = Plan(run_id=run_id, action=action, target_label=target.label, plan_path=plan_path)
+    work_dir = plan_path.parent
+    rsync_path, rsync_version = resolve_rsync(config)
+    root_count = len(target.roots)
+
+    for root_index, root in enumerate(target.roots, start=1):
+        progress("[{}/{}] planning {}".format(root_index, root_count, root.path))
+        if not root.path.exists() and action != "pull":
+            plan.chunks.append(
+                PlanChunk(
+                    chunk_type="missing-path",
+                    path=root.path,
+                    direction=action,
+                    summary="Skip missing path",
+                    lines=["- source: {}".format(root.source), "- reason: path does not exist locally"],
+                    applyable=False,
+                    status="skipped",
+                )
+            )
+            continue
+
+        repo_root = find_git_root(root.path) if root.path.exists() else None
+        force_git_reason = force_git_reason_for_root(action, root, repo_root, force_git)
+        if force_git_reason:
+            if root.path.exists() and root.path.is_file():
+                plan.chunks.append(
+                    PlanChunk(
+                        chunk_type="unsupported-path",
+                        path=root.path,
+                        direction=action,
+                        summary="Skip file target outside a forced directory sync",
+                        lines=[
+                            "- source: {}".format(root.source),
+                            "- force-git: {}".format(force_git_reason),
+                            "- reason: force-git applies to directory targets only",
+                        ],
+                        applyable=False,
+                        status="skipped",
+                    )
+                )
+                continue
+
+            plan.chunks.extend(
+                build_plain_chunks(
+                    action,
+                    root,
+                    config,
+                    ssh_host,
+                    rsync_path,
+                    rsync_version,
+                    work_dir,
+                    force_git=True,
+                    force_git_reason=force_git_reason,
+                )
+            )
+            continue
+
+        if repo_root:
+            plan.chunks.extend(build_git_chunks(action, root, repo_root, config, ssh_host, rsync_path, rsync_version, work_dir))
+            continue
+
+        if root.path.is_file():
+            plan.chunks.append(
+                PlanChunk(
+                    chunk_type="unsupported-path",
+                    path=root.path,
+                    direction=action,
+                    summary="Skip file target outside a Git repo",
+                    lines=[
+                        "- source: {}".format(root.source),
+                        "- reason: plain file targets are not supported; use a directory, profile, or repo path",
+                    ],
+                    applyable=False,
+                    status="skipped",
+                )
+            )
+            continue
+
+        plan.chunks.extend(build_plain_chunks(action, root, config, ssh_host, rsync_path, rsync_version, work_dir))
+
+    for index, chunk in enumerate(plan.chunks, start=1):
+        chunk.chunk_id = "chunk-{:04d}".format(index)
+
+    return plan
+
+
+def force_git_reason_for_root(
+    action: str,
+    root: RootSpec,
+    repo_root: Optional[Path],
+    requested: bool,
+) -> Optional[str]:
+    if requested:
+        return "requested by --force-git"
+    if action == "pull" and not root.path.exists():
+        return "auto (local target is missing)"
+    if root.path.is_dir() and repo_root is None:
+        return "auto (local target is not inside a Git repo)"
+    return None
+
+
+def build_git_chunks(
+    action: str,
+    root: RootSpec,
+    repo_root: Path,
+    config: Config,
+    ssh_host: Optional[str],
+    rsync_path: Optional[str],
+    rsync_version: Optional[str],
+    work_dir: Path,
+) -> List[PlanChunk]:
+    excludes = merge_excludes(config, root)
+    progress("inspecting git repo {}".format(repo_root))
+    untracked_count, untracked_error = count_untracked_files(repo_root)
+    progress("rsync dry-run for repo overlay {}".format(repo_root))
+    overlay_paths, overlay_error, overlay_preview, overlay_apply_command, include_patterns = repo_overlay_preview(
+        action, root, repo_root, ssh_host, rsync_path, work_dir
+    )
+    progress("collecting git snapshots for {}".format(repo_root))
+    local_snapshot = collect_git_snapshot_local(repo_root)
+    peer_snapshot = collect_git_snapshot_remote(ssh_host, repo_root) if ssh_host else None
+    classification, worktree_applyable = classify_worktree(local_snapshot, peer_snapshot)
+
+    peer_label = ssh_host or "unconfigured"
+    overlay_lines = [
+        "- source: {}".format(root.source),
+        "- candidate untracked files: {}".format(untracked_count),
+        "- overlay candidate paths from source side: {}".format(len(overlay_paths)),
+        "- include patterns: {}".format(", ".join(include_patterns) if include_patterns else "none"),
+        "- merged excludes: {}".format(", ".join(excludes) if excludes else "none"),
+        "- symlink policy: copy symlinks as symlinks, do not follow targets",
+    ]
+    if rsync_version:
+        overlay_lines.append("- rsync: {}{}".format(rsync_path or "rsync", " ({})".format(rsync_version)))
+    if untracked_error:
+        overlay_lines.append("- local note: {}".format(untracked_error))
+    if overlay_error:
+        overlay_lines.append("- preview status: unavailable ({})".format(overlay_error))
+    elif overlay_preview is None:
+        overlay_lines.append("- preview status: no candidate overlay paths")
+    elif overlay_preview.available:
+        overlay_lines.append("- preview status: available")
+        overlay_lines.append("- rsync dry-run changed items: {}".format(len(overlay_preview.changed_lines)))
+        overlay_lines.append("- rsync command: {}".format(" ".join(shlex.quote(arg) for arg in overlay_preview.command)))
+        preview_lines = limit_preview_lines(overlay_preview.changed_lines)
+        if preview_lines:
+            overlay_lines.append("- rsync preview:")
+            overlay_lines.extend("  {}".format(line) for line in preview_lines)
+        else:
+            overlay_lines.append("- rsync preview: no changes")
+    else:
+        overlay_lines.append("- preview status: unavailable ({})".format(overlay_preview.error or "rsync preview failed"))
+        overlay_lines.append("- rsync command: {}".format(" ".join(shlex.quote(arg) for arg in overlay_preview.command)))
+
+    chunks = [
+        PlanChunk(
+            chunk_type="git-sync",
+            path=repo_root,
+            direction=action,
+            summary="Sync Git refs and objects both ways without touching either worktree",
+            lines=[
+                "- source: {}".format(root.source),
+                "- peer host: {}".format(peer_label),
+                "- peer repo path: {}".format(repo_root),
+                "- planned local action: git fetch peer repo refs over ssh",
+                "- planned remote action: ssh to peer and fetch refs from current repo",
+            ],
+            applyable=bool(ssh_host),
+            metadata={"ssh_host": ssh_host or ""},
+        ),
+        PlanChunk(
+            chunk_type="repo-overlay",
+            path=repo_root,
+            direction=action,
+            summary="Sync local-only repo overlay paths without touching tracked files",
+            lines=overlay_lines,
+            applyable=bool(overlay_apply_command),
+            metadata={"apply_command": overlay_apply_command or [], "overlay_paths": overlay_paths},
+        ),
+        PlanChunk(
+            chunk_type="worktree-review",
+            path=repo_root,
+            direction=action,
+            summary="Inspect local vs peer worktree state before any current-machine worktree action",
+            lines=(
+                ["- classification: {}".format(classification)]
+                + format_snapshot("local", local_snapshot)
+                + format_snapshot("peer", peer_snapshot)
+                + [
+                    "- automated actions in v1: skip, show guidance, safe fast-forward, safe branch switch",
+                    "- manual only in v1: merge, rebase, stash/pop, reset, peer worktree changes",
+                ]
+            ),
+            applyable=worktree_applyable,
+        ),
+    ]
+    return chunks
+
+
+def build_plain_chunks(
+    action: str,
+    root: RootSpec,
+    config: Config,
+    ssh_host: Optional[str],
+    rsync_path: Optional[str],
+    rsync_version: Optional[str],
+    work_dir: Path,
+    force_git: bool = False,
+    force_git_reason: Optional[str] = None,
+) -> List[PlanChunk]:
+    excludes = merge_excludes(config, root)
+    if force_git:
+        excludes = [pattern for pattern in excludes if not is_git_metadata_exclude(pattern)]
+        nested_git_roots: List[Path] = []
+        truncated = False
+    else:
+        progress("scanning for nested git repos in {}".format(root.path))
+        nested_git_roots, truncated = scan_nested_git_roots(root.path)
+    progress("rsync dry-run for {}".format(root.path))
+    preview = plain_dir_preview(action, root.path, ssh_host, rsync_path, excludes, nested_git_roots)
+    apply_command, apply_error = build_plain_dir_rsync_command(
+        action,
+        root.path,
+        ssh_host,
+        rsync_path,
+        excludes,
+        nested_git_roots,
+        dry_run=False,
+    )
+
+    lines = [
+        "- source: {}".format(root.source),
+        "- peer host: {}".format(ssh_host or "unconfigured"),
+        "- local path exists: {}".format("yes" if root.path.exists() else "no (will be created on pull apply)"),
+        "- merged excludes: {}".format(", ".join(excludes) if excludes else "none"),
+        "- nested git roots excluded from plain-dir chunk: {}".format(len(nested_git_roots)),
+        "- symlink policy: do not follow symlink targets",
+    ]
+    if force_git:
+        lines.append("- force-git: {}".format(force_git_reason or "yes"))
+        lines.append("- force-git scope: include .git metadata and nested Git repos in rsync payload")
+    if rsync_version:
+        lines.append("- rsync: {}{}".format(rsync_path or "rsync", " ({})".format(rsync_version)))
+    if preview.available:
+        lines.append("- preview status: available")
+        lines.append("- rsync dry-run changed items: {}".format(len(preview.changed_lines)))
+        lines.append("- rsync command: {}".format(" ".join(shlex.quote(arg) for arg in preview.command)))
+        preview_lines = limit_preview_lines(preview.changed_lines)
+        if preview_lines:
+            lines.append("- rsync preview:")
+            lines.extend("  {}".format(line) for line in preview_lines)
+        else:
+            lines.append("- rsync preview: no changes")
+    else:
+        lines.append("- preview status: unavailable ({})".format(preview.error or "unknown reason"))
+    if truncated:
+        lines.append("- warning: directory scan truncated after {} directories".format(MAX_SCAN_DIRS))
+    if nested_git_roots:
+        for nested in nested_git_roots[:20]:
+            lines.append("- excluded nested repo: {}".format(nested))
+        if len(nested_git_roots) > 20:
+            lines.append("- ... {} more nested repos omitted from summary".format(len(nested_git_roots) - 20))
+
+    chunks: List[PlanChunk] = [
+        PlanChunk(
+            chunk_type="plain-dir",
+            path=root.path,
+            direction=action,
+            summary=(
+                "Force-sync directory including Git metadata"
+                if force_git
+                else "Sync plain directory with nested Git repos handled separately"
+            ),
+            lines=lines,
+            applyable=bool(apply_command),
+            apply_error=apply_error,
+            metadata={"apply_command": apply_command or []},
+        )
+    ]
+
+    if force_git:
+        return chunks
+
+    for nested_repo in nested_git_roots:
+        nested_root = RootSpec(path=nested_repo, source="nested-git:{}".format(root.path))
+        chunks.extend(build_git_chunks(action, nested_root, nested_repo, config, ssh_host, rsync_path, rsync_version, work_dir))
+
+    return chunks
+
+
+def write_plan(plan: Plan) -> None:
+    plan.plan_path.write_text(plan.render())
+
+
+def print_plan_summary(plan: Plan) -> None:
+    type_counts: Dict[str, int] = {}
+    applyable_count = 0
+    for chunk in plan.chunks:
+        type_counts[chunk.chunk_type] = type_counts.get(chunk.chunk_type, 0) + 1
+        if chunk.applyable:
+            applyable_count += 1
+
+    print("Planned {} chunks for {}".format(len(plan.chunks), plan.target_label))
+    for chunk_type in sorted(type_counts):
+        print("  - {:<15} {}".format(chunk_type, type_counts[chunk_type]))
+    print("Apply-capable chunks: {}".format(applyable_count))
+    print("Plan file: {}".format(plan.plan_path))
+
+
+def extract_plan_chunk_ids(plan_text: str) -> List[str]:
+    ids = []
+    for line in plan_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("=== ") or not stripped.endswith(" ==="):
+            continue
+        chunk_id = stripped[4:-4].strip()
+        if chunk_id.startswith("chunk-"):
+            ids.append(chunk_id)
+    return unique(ids)
+
+
+def selected_chunk_ids_from_plan(plan: Plan) -> List[str]:
+    plan_text = plan.plan_path.read_text()
+    selected = extract_plan_chunk_ids(plan_text)
+    known_ids = {chunk.chunk_id for chunk in plan.chunks}
+    return [chunk_id for chunk_id in selected if chunk_id in known_ids]
+
+
+def selected_apply_errors(plan: Plan, selected_chunk_ids: Sequence[str]) -> List[str]:
+    selected = set(selected_chunk_ids)
+    return unique(
+        [
+            chunk.apply_error
+            for chunk in plan.chunks
+            if chunk.chunk_id in selected and chunk.apply_error
+        ]
+    )
+
+
+def maybe_edit_plan(plan: Plan) -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        return
+
+    response = input("Open plan in {} before apply? [y/N]: ".format(editor)).strip().lower()
+    if response not in ("y", "yes"):
+        return
+
+    command = shlex.split(editor) + [str(plan.plan_path)]
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        raise UserError("Editor exited with status {}".format(result.returncode))
+
+
+def confirm_apply(selected_chunk_count: int, plan_path: Path) -> bool:
+    if selected_chunk_count <= 0:
+        print("No chunks selected in {} after plan edits. Nothing to apply.".format(plan_path))
+        return False
+
+    if os.environ.get("WSYNC_YES") == "yes":
+        return True
+
+    if not sys.stdin.isatty():
+        raise UserError(
+            "Refusing to apply without interactive confirmation. "
+            "Set WSYNC_YES=yes to apply non-interactively."
+        )
+
+    response = input("Apply {} selected chunk(s)? Type 'yes' to continue: ".format(selected_chunk_count)).strip()
+    return response == "yes"
+
+
+def append_log(log_path: Path, text: str) -> None:
+    with log_path.open("a") as handle:
+        handle.write(text)
+        if not text.endswith("\n"):
+            handle.write("\n")
+
+
+def format_command(args: Sequence[str]) -> str:
+    return " ".join(shlex.quote(arg) for arg in args)
+
+
+def log_command_result(log_path: Path, label: str, command: Sequence[str], result: subprocess.CompletedProcess) -> None:
+    append_log(log_path, "[{time}] {label}".format(time=datetime.now().isoformat(timespec="seconds"), label=label))
+    append_log(log_path, "$ {}".format(format_command(command)))
+    if result.stdout.strip():
+        append_log(log_path, result.stdout.rstrip())
+    if result.stderr.strip():
+        append_log(log_path, result.stderr.rstrip())
+    append_log(log_path, "exit={}\n".format(result.returncode))
+
+
+def is_itemized_rsync_line(line: str) -> bool:
+    return bool(line.strip()) and not line.startswith("sending ") and not line.startswith("sent ")
+
+
+def rsync_progress_reporter(label: str) -> Callable[[str], None]:
+    counted = [0]
+
+    def report(line: str) -> None:
+        if not is_itemized_rsync_line(line):
+            return
+        counted[0] += 1
+        progress_status("{} transferred {} item(s)".format(label, counted[0]))
+
+    return report
+
+
+def apply_rsync_chunk(chunk: PlanChunk, log_path: Path) -> Tuple[bool, str]:
+    apply_command = [str(value) for value in chunk.metadata.get("apply_command", [])]
+    if not apply_command:
+        return False, "missing apply command"
+
+    if chunk.direction == "pull":
+        chunk.path.mkdir(parents=True, exist_ok=True)
+
+    result = run_streaming_command(
+        apply_command,
+        rsync_progress_reporter("{} {}".format(chunk.chunk_id, chunk.path)),
+    )
+    progress_status_done()
+    log_command_result(log_path, "apply {} {}".format(chunk.chunk_type, chunk.path), apply_command, result)
+    if result.returncode != 0:
+        detail = first_line(result.stderr) or first_line(result.stdout) or "rsync apply failed"
+        return False, detail
+
+    itemized_lines = [line for line in result.stdout.splitlines() if is_itemized_rsync_line(line)]
+    return True, "applied ({} changed line(s))".format(len(itemized_lines))
+
+
+def apply_git_sync_chunk(chunk: PlanChunk, ssh_host: Optional[str], log_path: Path) -> Tuple[bool, str]:
+    host = ssh_host or chunk.metadata.get("ssh_host") or ""
+    if not host:
+        return False, "peer host is unconfigured"
+
+    repo_root = chunk.path
+    refspec = "+refs/heads/*:refs/remotes/wsync-peer/*"
+
+    local_fetch_command = [
+        "git",
+        "-C",
+        str(repo_root),
+        "fetch",
+        "--prune",
+        "--tags",
+        remote_path_spec(host, repo_root),
+        refspec,
+    ]
+    local_fetch_result = run_command(local_fetch_command, timeout=180)
+    log_command_result(log_path, "apply git-sync local fetch {}".format(repo_root), local_fetch_command, local_fetch_result)
+    if local_fetch_result.returncode != 0:
+        detail = first_line(local_fetch_result.stderr) or first_line(local_fetch_result.stdout) or "local git fetch failed"
+        return False, detail
+
+    source_spec = remote_path_spec(current_hostname(), repo_root)
+    script = "\n".join(
+        [
+            "repo={}".format(shlex.quote(str(repo_root))),
+            "source={}".format(shlex.quote(source_spec)),
+            "git -C \"$repo\" fetch --prune --tags \"$source\" '{}'".format(refspec),
+        ]
+    )
+    remote_result = ssh_command(host, script, timeout=180)
+    append_log(log_path, "[{time}] apply git-sync remote fetch {repo}".format(time=datetime.now().isoformat(timespec="seconds"), repo=repo_root))
+    append_log(log_path, "$ ssh {} sh -lc {}".format(shlex.quote(host), shlex.quote(script)))
+    if remote_result.stdout.strip():
+        append_log(log_path, remote_result.stdout.rstrip())
+    if remote_result.stderr.strip():
+        append_log(log_path, remote_result.stderr.rstrip())
+    append_log(log_path, "exit={}\n".format(remote_result.returncode))
+    if remote_result.returncode != 0:
+        detail = first_line(remote_result.stderr) or first_line(remote_result.stdout) or "remote git fetch failed"
+        return False, detail
+
+    return True, "applied (local+remote fetch complete)"
+
+
+def apply_selected_chunks(plan: Plan, ssh_host: Optional[str], selected_chunk_ids: Sequence[str], log_path: Path) -> int:
+    selected = set(selected_chunk_ids)
+    applied = 0
+    skipped = 0
+    failed = 0
+    selected_count = sum(1 for chunk in plan.chunks if chunk.chunk_id in selected)
+    started = 0
+
+    for chunk in plan.chunks:
+        if chunk.chunk_id not in selected:
+            chunk.status = "skipped"
+            skipped += 1
+            continue
+
+        started += 1
+        progress(
+            "[{}/{}] applying {} {} {}".format(
+                started, selected_count, chunk.chunk_id, chunk.chunk_type, chunk.path
+            )
+        )
+
+        if not chunk.applyable:
+            chunk.status = "skipped"
+            detail = chunk.apply_error or "not applyable in current environment"
+            skipped += 1
+            chunk.lines.append("- apply result: {}".format(detail))
+            print("[SKIPPED] {} {} -- {}".format(chunk.chunk_id, chunk.summary, detail))
+            continue
+
+        if chunk.chunk_type == "git-sync":
+            ok, detail = apply_git_sync_chunk(chunk, ssh_host, log_path)
+        elif chunk.chunk_type in ("plain-dir", "repo-overlay"):
+            ok, detail = apply_rsync_chunk(chunk, log_path)
+        elif chunk.chunk_type == "worktree-review":
+            chunk.status = "skipped"
+            detail = "guidance-only (no automatic worktree action applied)"
+            skipped += 1
+            chunk.lines.append("- apply result: {}".format(detail))
+            print("[SKIPPED] {} {} -- {}".format(chunk.chunk_id, chunk.summary, detail))
+            continue
+        else:
+            chunk.status = "skipped"
+            detail = "non-actionable chunk type"
+            skipped += 1
+            chunk.lines.append("- apply result: {}".format(detail))
+            print("[SKIPPED] {} {} -- {}".format(chunk.chunk_id, chunk.summary, detail))
+            continue
+
+        chunk.lines.append("- apply result: {}".format(detail))
+        if ok:
+            chunk.status = "applied"
+            applied += 1
+            print("[APPLIED] {} {}".format(chunk.chunk_id, chunk.summary))
+        else:
+            chunk.status = "failed"
+            failed += 1
+            print("[FAILED ] {} {} -- {}".format(chunk.chunk_id, chunk.summary, detail))
+
+    print("Apply summary: applied={}, skipped={}, failed={}".format(applied, skipped, failed))
+    return 1 if failed else 0
+
+
+def acquire_apply_lock() -> Path:
+    lock_path = state_root() / "locks" / "apply.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise UserError("Another wsync apply run appears to be active ({})".format(lock_path))
+
+    with os.fdopen(fd, "w") as handle:
+        handle.write("pid={}\n".format(os.getpid()))
+        handle.write("created_at={}\n".format(datetime.now().isoformat(timespec="seconds")))
+
+    return lock_path
+
+
+def release_apply_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def run_doctor(config: Config) -> int:
+    checks: List[DoctorCheck] = []
+    hostname = current_hostname()
+    peer = config.peer_for(hostname)
+    ssh_host = config.ssh_host_for(hostname)
+
+    checks.append(DoctorCheck("hostname", "ok", hostname))
+    checks.append(
+        DoctorCheck(
+            "config path",
+            "ok" if config.config_path.exists() else "warn",
+            str(config.config_path) + ("" if config.config_path.exists() else " (missing, optional for path targets)"),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            "profiles dir",
+            "ok" if config.profiles_dir.exists() else "warn",
+            str(config.profiles_dir) + ("" if config.profiles_dir.exists() else " (missing, optional until profiles are used)"),
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            "python",
+            "ok" if Path("/usr/bin/python3").exists() else "error",
+            "/usr/bin/python3" if Path("/usr/bin/python3").exists() else "missing",
+        )
+    )
+    checks.append(
+        DoctorCheck(
+            "toml parser",
+            "ok" if config.parser_name else "warn",
+            config.parser_name or "missing (use Python 3.11+ tomllib or vendor tomli into .bin/_vendor/)",
+        )
+    )
+
+    for tool in ("git", "ssh"):
+        path = shutil.which(tool)
+        checks.append(DoctorCheck(tool, "ok" if path else "error", path or "not found in PATH"))
+
+    rsync_path, rsync_version = resolve_rsync(config)
+    checks.append(
+        DoctorCheck(
+            "rsync",
+            "ok" if rsync_path else "error",
+            "{}{}".format(rsync_path or "not found", " ({})".format(rsync_version) if rsync_version else ""),
+        )
+    )
+
+    checks.append(DoctorCheck("peer", "ok" if peer else "warn", peer or "unconfigured"))
+    checks.append(DoctorCheck("ssh host", "ok" if ssh_host else "error", ssh_host or "unconfigured"))
+
+    state = state_root()
+    try:
+        (state / "runs").mkdir(parents=True, exist_ok=True)
+        (state / "logs").mkdir(parents=True, exist_ok=True)
+        (state / "locks").mkdir(parents=True, exist_ok=True)
+        checks.append(DoctorCheck("state dirs", "ok", str(state)))
+    except OSError as error:
+        checks.append(DoctorCheck("state dirs", "error", str(error)))
+
+    if ssh_host:
+        host_result = ssh_command(ssh_host, "hostname -s", timeout=6)
+        if host_result.returncode == 0:
+            checks.append(DoctorCheck("ssh connectivity", "ok", first_line(host_result.stdout) or "connected"))
+
+            remote_python = ssh_command(ssh_host, "test -x /usr/bin/python3 && /usr/bin/python3 --version", timeout=6)
+            checks.append(
+                DoctorCheck(
+                    "remote python",
+                    "ok" if remote_python.returncode == 0 else "warn",
+                    first_line(remote_python.stdout) or first_line(remote_python.stderr) or "unavailable",
+                )
+            )
+
+            remote_git = ssh_command(ssh_host, "command -v git >/dev/null && git --version", timeout=6)
+            checks.append(
+                DoctorCheck(
+                    "remote git",
+                    "ok" if remote_git.returncode == 0 else "warn",
+                    first_line(remote_git.stdout) or first_line(remote_git.stderr) or "unavailable",
+                )
+            )
+
+            remote_rsync = ssh_command(
+                ssh_host,
+                "command -v rsync >/dev/null && rsync --version 2>/dev/null | head -n 1",
+                timeout=6,
+            )
+            checks.append(
+                DoctorCheck(
+                    "remote rsync",
+                    "ok" if remote_rsync.returncode == 0 else "warn",
+                    first_line(remote_rsync.stdout) or first_line(remote_rsync.stderr) or "unavailable",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    "ssh connectivity",
+                    "warn",
+                    first_line(host_result.stderr) or first_line(host_result.stdout) or "connection failed",
+                )
+            )
+
+    width = max(len(check.name) for check in checks)
+    exit_code = 0
+    for check in checks:
+        if check.status == "error":
+            exit_code = 1
+        print("{:<{width}}  {:<5}  {}".format(check.name, check.status.upper(), check.detail, width=width))
+
+    return exit_code
+
+
+def main(argv: Sequence[str]) -> int:
+    command = parse_cli(argv)
+    config = Config.load()
+
+    if command.action == "doctor":
+        return run_doctor(config)
+
+    hostname = current_hostname()
+    ssh_host = config.ssh_host_for(hostname)
+
+    if command.action == "peer":
+        if not ssh_host:
+            raise UserError(
+                "No SSH peer configured for host {}. Add [machines.{}] with peer or ssh_host to {}.".format(
+                    hostname, hostname, config.config_path
+                )
+            )
+        print(ssh_host)
+        return 0
+
+    if not ssh_host:
+        raise UserError(
+            "No SSH peer configured for host {}. Add [machines.{}] with peer or ssh_host to {}.".format(
+                hostname, hostname, config.config_path
+            )
+        )
+    if command.action == "send":
+        return run_send(ssh_host, command.target, command.dest)
+
+    target = resolve_target(config, command.target)
+
+    run_id, _run_dir, plan_path = create_run_dir()
+    plan = build_plan(command.action, target, config, ssh_host, plan_path, run_id, force_git=command.force_git)
+    write_plan(plan)
+    print_plan_summary(plan)
+
+    print("You can edit the plan file and remove chunk blocks before apply.")
+    maybe_edit_plan(plan)
+
+    selected_chunk_ids = selected_chunk_ids_from_plan(plan)
+    selected_set = set(selected_chunk_ids)
+    selected_applyable_count = sum(1 for chunk in plan.chunks if chunk.chunk_id in selected_set and chunk.applyable)
+
+    print("Selected chunks after plan review: {}".format(len(selected_chunk_ids)))
+    print("Selected apply-capable chunks: {}".format(selected_applyable_count))
+    apply_errors = selected_apply_errors(plan, selected_chunk_ids)
+    if selected_chunk_ids and selected_applyable_count == 0 and apply_errors:
+        raise UserError(
+            "No selected chunks can be applied: {}. Run `wsync doctor` for details.".format(
+                "; ".join(apply_errors)
+            )
+        )
+    if selected_applyable_count > 0 and not confirm_apply(selected_applyable_count, plan.plan_path):
+        print("Apply canceled. Plan kept at {}".format(plan.plan_path))
+        return 0
+
+    lock_path = acquire_apply_lock()
+    log_path = state_root() / "logs" / (run_id + ".log")
+    append_log(log_path, "run_id={} action={} target={}".format(run_id, plan.action, plan.target_label))
+
+    try:
+        exit_code = apply_selected_chunks(plan, ssh_host, selected_chunk_ids, log_path)
+    finally:
+        release_apply_lock(lock_path)
+
+    write_plan(plan)
+    print("Updated plan with apply statuses: {}".format(plan.plan_path))
+    print("Run log: {}".format(log_path))
+    return exit_code
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except UserError as error:
+        print("wsync: {}".format(error), file=sys.stderr)
+        raise SystemExit(2)
+    except KeyboardInterrupt:
+        print("wsync: interrupted", file=sys.stderr)
+        raise SystemExit(130)
